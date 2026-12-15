@@ -59,6 +59,22 @@ func TestPingMapsToPingMode(t *testing.T) {
 	}
 }
 
+// A SIP monitor with no cycle count sends one OPTIONS per tick: zero on the
+// wire would mean "until cancelled", a run that never ends.
+func TestSipMonitorCyclesDefault(t *testing.T) {
+	reg := NewMonitorRegistry([]MonitorConfig{
+		{ID: "none", Kind: "sip", Target: "1.1.1.1", IntervalS: 10},
+		{ID: "unset", Kind: "sip", Target: "1.1.1.1", IntervalS: 10, SIP: &SipParams{Transport: "udp"}},
+		{ID: "three", Kind: "sip", Target: "1.1.1.1", IntervalS: 10, SIP: &SipParams{Cycles: 3}},
+	})
+	want := map[string]uint32{"none": 1, "unset": 1, "three": 3}
+	for _, m := range reg.AssignmentFor("any").Monitors {
+		if got := m.GetSipOptions().GetCycles(); got != want[m.Id] {
+			t.Errorf("monitor %s: cycles = %d, want %d", m.Id, got, want[m.Id])
+		}
+	}
+}
+
 func monitorIDs(as *pb.Assignment) []string {
 	out := make([]string, 0, len(as.Monitors))
 	for _, m := range as.Monitors {

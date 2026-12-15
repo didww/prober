@@ -33,10 +33,17 @@ build-go:
 dev-web:
 	cd web && npm run dev
 
-## proto: regenerate the gRPC stubs from api/proto (needs buf via `go run`)
+# buf is pinned here rather than as a tool in go.mod: tool dependencies share
+# the main module's versions, and buf's would raise the protobuf runtime the
+# binaries ship with (to a pre-release, as of v1.76.0). `go run pkg@version`
+# resolves it on its own. The protoc-gen-go* plugins it calls stay in go.mod,
+# so the stubs match the runtime.
+BUF_VERSION ?= v1.76.0
+
+## proto: regenerate the gRPC stubs from api/proto (fetches buf via `go run`)
 .PHONY: proto
 proto:
-	cd api && go run github.com/bufbuild/buf/cmd/buf generate
+	cd api && go run github.com/bufbuild/buf/cmd/buf@$(BUF_VERSION) generate
 
 ## test: everything that runs without special privileges
 .PHONY: test

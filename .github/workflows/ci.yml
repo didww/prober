@@ -2,10 +2,42 @@ name: CI
 
 on:
   push:
-    branches: [go-rewrite, main]
+    branches: [master]
+  # A new advisory can affect code that has not changed: scan master weekly.
+  schedule:
+    - cron: "0 6 * * 1"
   pull_request:
 
 jobs:
+  # Its own job, so an advisory published against code a PR did not touch
+  # fails this check alone and does not skip the integration tests.
+  # govulncheck is pinned as a tool in go.mod and updated with the other
+  # dependencies; it fails on a known vulnerability reachable from our code.
+  vulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Vulnerability check
+        run: go tool govulncheck ./...
+
+  # The SPA is otherwise first built by the release workflow, after the
+  # release is published.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Type-check and build the SPA
+        working-directory: web
+        run: npm ci && npm run build
+
   build-test:
     runs-on: ubuntu-latest
     steps:

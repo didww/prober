@@ -41,7 +41,7 @@ jobs:
           go-version-file: go.mod
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
 
@@ -91,7 +91,7 @@ jobs:
           ls -l *.deb
 
       - name: Upload to the APT repository
-        uses: yeti-switch/upload-debian-pkg-action@v2
+        uses: yeti-switch/upload-debian-pkg-action@v4
         with:
           pkgs: "*.deb"
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
@@ -116,7 +116,7 @@ jobs:
           go-version-file: go.mod
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
 

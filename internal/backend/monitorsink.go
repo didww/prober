@@ -25,14 +25,10 @@ func isMonitorJob(jobID string) bool { return strings.HasPrefix(jobID, monitorJo
 
 func monitorIDOf(jobID string) string { return strings.TrimPrefix(jobID, monitorJobPrefix) }
 
-// rttBuckets are histogram bucket bounds in seconds, tuned for network RTT
-// (1ms to 5s) rather than the client_golang defaults (which start at 5ms).
-var rttBuckets = []float64{0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5}
-
 // baseLabels are the fixed dimensions on every monitor metric. Operator-defined
 // labels (supplier, …) vary per monitor and are exposed on prober_monitor_info,
-// joined to these on (site, monitor) in Grafana — a fixed-label vector cannot
-// hold varying label names, and this keeps histograms idiomatic.
+// joined to these on (site, monitor) in Grafana, since a fixed-label vector
+// cannot hold varying label names.
 var baseLabels = []string{"site", "monitor", "kind", "target", "transport"}
 
 // MonitorSink turns self-scheduled monitor events into Prometheus metrics and,
@@ -46,7 +42,8 @@ type MonitorSink struct {
 
 	probesTotal  *prometheus.CounterVec
 	successTotal *prometheus.CounterVec
-	rttSeconds   *prometheus.HistogramVec
+	rttSeconds   *prometheus.GaugeVec
+	rttSamples   *prometheus.SummaryVec
 	lossRatio    *prometheus.GaugeVec
 	up           *prometheus.GaugeVec
 	sipResponses *prometheus.CounterVec
@@ -252,6 +249,7 @@ func (s *MonitorSink) forgetLocked(k monKey) {
 	s.probesTotal.DeletePartialMatch(p)
 	s.successTotal.DeletePartialMatch(p)
 	s.rttSeconds.DeletePartialMatch(p)
+	s.rttSamples.DeletePartialMatch(p)
 	s.lossRatio.DeletePartialMatch(p)
 	s.up.DeletePartialMatch(p)
 	s.sipResponses.DeletePartialMatch(p)
@@ -286,8 +284,18 @@ func (s *MonitorSink) Sweep(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for k, st := range s.state {
-		if !st.last.At.IsZero() && now.Sub(st.last.At) > forgetAfterFor(st.intervalS) {
+		if st.last.At.IsZero() {
+			continue
+		}
+		age := now.Sub(st.last.At)
+		switch {
+		case age > forgetAfterFor(st.intervalS):
 			s.forgetLocked(k)
+		case age > staleAfter(st.intervalS):
+			// A silent site's last RTT is not a measurement of now: drop it
+			// as soon as the monitors page calls the site stale, rather than
+			// leave it looking live until the site is forgotten.
+			s.rttSeconds.DeletePartialMatch(prometheus.Labels{"site": k.site, "monitor": k.monitor})
 		}
 	}
 	changed := map[string]Aggregate{}
@@ -443,10 +451,18 @@ func NewMonitorSink(reg *MonitorRegistry, vl *vlog.Client, promReg prometheus.Re
 			Name: "prober_monitor_probes_success_total",
 			Help: "Monitor probes that reached the target (trace/ping) or got any final response (sip).",
 		}, baseLabels),
-		rttSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "prober_monitor_rtt_seconds",
-			Help:    "Round-trip time to the monitor target.",
-			Buckets: rttBuckets,
+		// The last value and a sum/count, not a histogram: a histogram costs a
+		// series per bucket for every (site, monitor), which dominated the
+		// exposition. The gauge alone would only show what is current at
+		// scrape time; the sum and count take every probe, so the mean over
+		// any window (rate of _sum over rate of _count) is exact.
+		rttSeconds: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "prober_monitor_rtt_seconds",
+			Help: "Round-trip time to the target on the last probe; absent when that probe got no answer or the site has gone stale.",
+		}, baseLabels),
+		rttSamples: prometheus.NewSummaryVec(prometheus.SummaryOpts{
+			Name: "prober_monitor_rtt_samples_seconds",
+			Help: "Round-trip time of every probe that got an answer, as a sum and count (no quantiles).",
 		}, baseLabels),
 		lossRatio: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "prober_monitor_loss_ratio",
@@ -461,7 +477,7 @@ func NewMonitorSink(reg *MonitorRegistry, vl *vlog.Client, promReg prometheus.Re
 			Help: "SIP OPTIONS responses by status code (\"timeout\" when none).",
 		}, append(append([]string{}, baseLabels...), "code")),
 	}
-	promReg.MustRegister(s.probesTotal, s.successTotal, s.rttSeconds, s.lossRatio, s.up, s.sipResponses, s)
+	promReg.MustRegister(s.probesTotal, s.successTotal, s.rttSeconds, s.rttSamples, s.lossRatio, s.up, s.sipResponses, s)
 	return s
 }
 
@@ -570,6 +586,7 @@ func (s *MonitorSink) OnMonitorEvent(site string, ev *pb.JobEvent) {
 		// A failed probe (resolve/policy/engine): count it and mark down.
 		s.probesTotal.WithLabelValues(lv...).Inc()
 		s.up.WithLabelValues(lv...).Set(0)
+		s.recordRTT(lv, nil)
 		s.mu.Lock()
 		s.keepLocked(site, id, st)
 		st.last = Outcome{At: time.Now(), Resolved: st.resolved, Source: st.source, Error: e.Error.Message}
@@ -624,8 +641,15 @@ func (s *MonitorSink) onCycle(site, id string, st *monState, lv []string, c *pb.
 	s.probesTotal.WithLabelValues(lv...).Inc()
 	if reached {
 		s.successTotal.WithLabelValues(lv...).Inc()
-		s.rttSeconds.WithLabelValues(lv...).Observe(float64(hop.AvgUs) / 1e6)
 	}
+	// This cycle's own sample, not the run's mean (AvgUs), which lags a
+	// change by up to the whole run; unset when this cycle's probe was lost,
+	// even though reached counts any answer so far in the run.
+	var sample *uint32
+	if reached {
+		sample = hop.SampleUs
+	}
+	s.recordRTT(lv, sample)
 	s.up.WithLabelValues(lv...).Set(boolGauge(reached))
 	loss := 1.0
 	if reached {
@@ -666,9 +690,11 @@ func (s *MonitorSink) onSipResult(site, id string, st *monState, lv []string, r 
 		s.successTotal.WithLabelValues(lv...).Inc()
 	}
 	s.up.WithLabelValues(lv...).Set(boolGauge(success))
-	if r.Responded && r.RttUs != nil {
-		s.rttSeconds.WithLabelValues(lv...).Observe(float64(*r.RttUs) / 1e6)
+	var sample *uint32
+	if r.Responded {
+		sample = r.RttUs
 	}
+	s.recordRTT(lv, sample)
 
 	s.mu.Lock()
 	s.keepLocked(site, id, st)
@@ -680,6 +706,19 @@ func (s *MonitorSink) onSipResult(site, id string, st *monState, lv []string, r 
 		st.last.RTTUs, st.last.HasRTT = *r.RttUs, true
 	}
 	s.mu.Unlock()
+}
+
+// recordRTT exports one probe's RTT: it becomes the last value and is added
+// to the sum and count. A probe with no answer (nil) removes the last value,
+// so a stale RTT never stands in for a target that has stopped answering.
+func (s *MonitorSink) recordRTT(lv []string, us *uint32) {
+	if us == nil {
+		s.rttSeconds.DeleteLabelValues(lv...)
+		return
+	}
+	v := float64(*us) / 1e6
+	s.rttSeconds.WithLabelValues(lv...).Set(v)
+	s.rttSamples.WithLabelValues(lv...).Observe(v)
 }
 
 // boolGauge maps a health boolean to a gauge value.

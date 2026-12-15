@@ -122,12 +122,21 @@ func monitorToProto(m MonitorConfig) *pb.Monitor {
 		if sp == nil {
 			sp = &SipParams{}
 		}
+		// A probe run with no cycle count never ends ("until cancelled", as
+		// the SIP tool means it), and the agent skips every tick while a run
+		// is in progress: the monitor would send OPTIONS every interval_ms
+		// (1s) forever instead of once per interval_s, and never re-resolve
+		// its target. One OPTIONS per tick is what a monitor means.
+		cycles := sp.Cycles
+		if cycles == 0 {
+			cycles = 1
+		}
 		pm.Spec = &pb.Monitor_SipOptions{SipOptions: &pb.SipOptionsSpec{
 			Target:     m.Target,
 			Port:       sp.Port,
 			Transport:  sipTransportOf(sp.Transport),
 			Family:     familyOf(sp.Family),
-			Cycles:     sp.Cycles,
+			Cycles:     cycles,
 			IntervalMs: sp.IntervalMS,
 			TimeoutMs:  sp.TimeoutMS,
 		}}

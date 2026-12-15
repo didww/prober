@@ -14,7 +14,7 @@ all: build
 ## web: build the Vue SPA into web/dist, where go:embed picks it up
 .PHONY: web
 web:
-	cd web && npm ci && npm run build
+	cd web && npm ci --ignore-scripts && npm run build
 	touch web/dist/.gitkeep
 
 .PHONY: build

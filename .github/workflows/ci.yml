@@ -36,7 +36,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Type-check and build the SPA
         working-directory: web
-        run: npm ci && npm run build
+        run: npm ci --ignore-scripts && npm run build
 
   build-test:
     runs-on: ubuntu-latest

@@ -47,7 +47,7 @@ jobs:
 
       - name: Build the SPA (embedded in the backend)
         working-directory: web
-        run: npm ci && npm run build
+        run: npm ci --ignore-scripts && npm run build
 
       - name: Version
         id: v
@@ -124,7 +124,7 @@ jobs:
       # keeps the step identical.
       - name: Build the SPA
         working-directory: web
-        run: npm ci && npm run build
+        run: npm ci --ignore-scripts && npm run build
 
       - name: Version
         id: v

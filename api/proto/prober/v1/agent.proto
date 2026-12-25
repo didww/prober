@@ -333,6 +333,11 @@ message Cycle {
   // TTL at which the target answered, 0 while not yet reached.
   uint32 reached_at = 2;
   repeated Hop hops = 3;
+  // RTTs of the target's own answers since the previous cycle was reported,
+  // in order of arrival. Unlike a hop's sample and totals, these include
+  // answers to earlier cycles that came after their cycle was reported, and
+  // never a router's.
+  repeated uint32 target_rtts_us = 4;
 }
 
 message Hop {

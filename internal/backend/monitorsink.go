@@ -74,19 +74,8 @@ type monState struct {
 	startedAt time.Time
 	lastCycle *pb.Cycle
 
-	// What the run in progress has already been seen to report at each TTL,
-	// so a cycle's running totals yield the replies new since the last one.
-	seen map[uint32]hopSeen
-
 	// The newest outcome, for the monitors page. Zero until the first result.
 	last Outcome
-}
-
-// hopSeen is how many replies a TTL had reported by the latest cycle, and
-// the sum of their RTTs in microseconds.
-type hopSeen struct {
-	received uint32
-	sumUs    uint64
 }
 
 // Outcome is one probe's result as the monitors page shows it: when it came,
@@ -643,7 +632,6 @@ func (s *MonitorSink) onStarted(st *monState, ev *pb.JobEvent, started *pb.JobSt
 		st.startedAt = ev.Time.AsTime()
 	}
 	st.lastCycle = nil
-	st.seen = nil
 }
 
 // onCycle updates RTT, loss, and up from a trace/ping cycle, and keeps the
@@ -663,7 +651,10 @@ func (s *MonitorSink) onCycle(site, id string, st *monState, lv []string, c *pb.
 
 	s.mu.Lock()
 	s.keepLocked(site, id, st)
-	s.recordRTTLocked(lv, st.newRTTs(c, hop, reached))
+	// Not the destination hop's sample or totals: a sample is unset when the
+	// answer came after its cycle was reported, and both can hold a router's
+	// replies after a route change.
+	s.recordRTTLocked(lv, c.TargetRttsUs)
 	st.last = Outcome{
 		At: time.Now(), Resolved: st.resolved, Source: st.source,
 		Up: reached, LossPct: loss * 100, Reached: reached, Cycles: c.Number, Hops: len(c.Hops),
@@ -711,53 +702,6 @@ func (s *MonitorSink) onSipResult(site, id string, st *monState, lv []string, r 
 		st.last.RTTUs, st.last.HasRTT = *r.RttUs, true
 	}
 	s.mu.Unlock()
-}
-
-// newRTTs returns the RTTs, in microseconds and newest last, of the replies
-// the target gave since the previous cycle of this run. It works from the
-// hop's running totals rather than SampleUs, which is unset when a cycle is
-// reported before its reply arrives: a trace probes the target last, so any
-// RTT beyond the short remainder of the interval would never be seen.
-//
-// The newest RTT is exact. When several replies arrived in one cycle the
-// others are known only by their sum, and are returned as their mean.
-func (st *monState) newRTTs(c *pb.Cycle, dest *pb.Hop, reached bool) []uint32 {
-	var out []uint32
-	// Every hop is tracked, not just the target's: when a path shortens, the
-	// target moves to a TTL a router used to answer at, and that router's
-	// replies are not the target's.
-	for _, h := range c.Hops {
-		prev := st.seen[h.Ttl]
-		if h.Received < prev.received {
-			prev = hopSeen{} // a new run whose Started event was missed
-		}
-		n := h.Received - prev.received
-		if n == 0 {
-			continue
-		}
-		sum := prev.sumUs + uint64(h.LastUs)
-		var rest uint32
-		if n > 1 {
-			// AvgUs is truncated to a microsecond, so the difference can be
-			// slightly off; the hop's extremes bound it.
-			if total := uint64(h.AvgUs) * uint64(h.Received); total > sum {
-				rest = uint32((total - sum) / uint64(n-1))
-			}
-			rest = max(h.BestUs, min(rest, h.WorstUs))
-			sum += uint64(rest) * uint64(n-1)
-		}
-		if st.seen == nil {
-			st.seen = map[uint32]hopSeen{}
-		}
-		st.seen[h.Ttl] = hopSeen{received: h.Received, sumUs: sum}
-		if reached && h == dest {
-			for range n - 1 {
-				out = append(out, rest)
-			}
-			out = append(out, h.LastUs)
-		}
-	}
-	return out
 }
 
 // recordRTTLocked exports the RTTs of newly received answers: each is added

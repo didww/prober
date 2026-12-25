@@ -45,6 +45,10 @@ type Cycle struct {
 	// Hops runs from FirstTTL up to the last TTL worth showing: the target's
 	// once reached, MaxTTL before that.
 	Hops []Hop
+	// TargetRTTs are the target's own answers since the previous cycle was
+	// reported, in order of arrival. They include answers to earlier cycles
+	// that came after their cycle was reported, and never a router's.
+	TargetRTTs []time.Duration
 }
 
 // Hop is one TTL's sample for this cycle plus its aggregates over the run.

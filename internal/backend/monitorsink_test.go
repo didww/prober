@@ -44,7 +44,7 @@ func reachedCycle(n, sampleUs uint32) *pb.JobEvent {
 		Cycle: &pb.Cycle{Number: n, ReachedAt: 1, Hops: []*pb.Hop{{
 			Ttl: 1, Addresses: []*pb.HopAddress{{Ip: "1.2.3.4"}},
 			Sent: n, Received: n, SampleUs: u32(sampleUs), LastUs: sampleUs, AvgUs: 99000,
-		}}},
+		}}, TargetRttsUs: []uint32{sampleUs}},
 	}}
 }
 
@@ -60,7 +60,7 @@ func TestSinkTraceMetrics(t *testing.T) {
 		Cycle: &pb.Cycle{Number: 1, ReachedAt: 1, Hops: []*pb.Hop{{
 			Ttl: 1, Addresses: []*pb.HopAddress{{Ip: "1.2.3.4"}},
 			Sent: 1, Received: 1, LossPct: 0, SampleUs: u32(12000), LastUs: 12000, AvgUs: 15000,
-		}}},
+		}}, TargetRttsUs: []uint32{12000}},
 	}})
 
 	lv := []string{"fra", "t1", "trace", "1.2.3.4", "icmp"}
@@ -99,6 +99,7 @@ func TestSinkTraceRTTLostCycle(t *testing.T) {
 	lost := reachedCycle(3, 0)
 	hop := lost.GetCycle().Hops[0]
 	hop.SampleUs, hop.Received, hop.LastUs = nil, 2, 30000
+	lost.GetCycle().TargetRttsUs = nil
 	s.OnMonitorEvent("fra", lost)
 	if n := testutil.CollectAndCount(s.rttSeconds); n != 0 {
 		t.Errorf("rtt_seconds series after a lost cycle = %d, want 0", n)
@@ -112,13 +113,6 @@ prober_monitor_rtt_samples_seconds_count{kind="trace",monitor="t1",site="fra",ta
 	if err := testutil.CollectAndCompare(s.rttSamples, readerFrom(want)); err != nil {
 		t.Errorf("rtt_samples: %v", err)
 	}
-}
-
-// traceCycle is a cycle of a run whose target is the last of hops.
-func traceCycle(n uint32, hops ...*pb.Hop) *pb.JobEvent {
-	return &pb.JobEvent{JobId: "mon:t1", Event: &pb.JobEvent_Cycle{
-		Cycle: &pb.Cycle{Number: n, ReachedAt: hops[len(hops)-1].Ttl, Hops: hops},
-	}}
 }
 
 func expectRTTSamples(t *testing.T, s *MonitorSink, sum string, count int) {
@@ -135,54 +129,41 @@ prober_monitor_rtt_samples_seconds_count%s %d
 	}
 }
 
-// A target slower than what is left of the interval after its probe answers
-// after its cycle was reported: no cycle but the last carries a sample, yet
-// every reply must be counted once and the last RTT kept.
-func TestSinkTraceRTTLateReplies(t *testing.T) {
+// The RTT metrics take exactly the target's answers the agent reports, which
+// may be none or several in a cycle, whatever the hop at the target's TTL
+// says: its sample is unset for a late answer, and its totals can hold a
+// router's replies.
+func TestSinkTraceRTTFromTargetAnswers(t *testing.T) {
 	s := newTestSink(t, []MonitorConfig{
 		{ID: "t1", Kind: "trace", Target: "1.2.3.4", IntervalS: 10},
 	}, nil)
 	lv := []string{"fra", "t1", "trace", "1.2.3.4", "icmp"}
-	started := &pb.JobEvent{JobId: "mon:t1", Event: &pb.JobEvent_Started{Started: &pb.JobStarted{Resolved: "1.2.3.4"}}}
-
-	s.OnMonitorEvent("fra", started)
-	s.OnMonitorEvent("fra", &pb.JobEvent{JobId: "mon:t1", Event: &pb.JobEvent_Cycle{
-		Cycle: &pb.Cycle{Number: 1, Hops: []*pb.Hop{{Ttl: 5, Sent: 1}}},
-	}})
-	if n := testutil.CollectAndCount(s.rttSeconds); n != 0 {
-		t.Fatalf("rtt_seconds series before any reply = %d, want 0", n)
+	cycle := func(n uint32, hop *pb.Hop, rtts ...uint32) {
+		s.OnMonitorEvent("fra", &pb.JobEvent{JobId: "mon:t1", Event: &pb.JobEvent_Cycle{
+			Cycle: &pb.Cycle{Number: n, ReachedAt: 5, Hops: []*pb.Hop{hop}, TargetRttsUs: rtts},
+		}})
 	}
-	// The first cycle's reply shows up in the second cycle's totals.
-	s.OnMonitorEvent("fra", traceCycle(2, &pb.Hop{Ttl: 5, Sent: 2, Received: 1, LastUs: 125000, BestUs: 125000, AvgUs: 125000, WorstUs: 125000}))
+
+	// A late answer: no sample, but counted.
+	cycle(1, &pb.Hop{Ttl: 5, Sent: 2, Received: 1, LastUs: 125000, AvgUs: 125000}, 125000)
 	if v := testutil.ToFloat64(s.rttSeconds.WithLabelValues(lv...)); v != 0.125 {
 		t.Errorf("rtt_seconds = %v, want 0.125", v)
 	}
 	expectRTTSamples(t, s, "0.125", 1)
-	// The last cycle waits for its own reply, so it brings two.
-	s.OnMonitorEvent("fra", traceCycle(3, &pb.Hop{Ttl: 5, Sent: 3, Received: 3, SampleUs: u32(500000), LastUs: 500000, BestUs: 125000, AvgUs: 250000, WorstUs: 500000}))
+
+	// The last cycle of a run waits for its own answer, so it brings two.
+	cycle(2, &pb.Hop{Ttl: 5, Sent: 3, Received: 3, SampleUs: u32(500000), LastUs: 500000, AvgUs: 250000}, 125000, 500000)
 	if v := testutil.ToFloat64(s.rttSeconds.WithLabelValues(lv...)); v != 0.5 {
 		t.Errorf("rtt_seconds = %v, want 0.5", v)
 	}
 	expectRTTSamples(t, s, "0.75", 3)
 
-	// The next run's totals start over, even if they are not below the last's.
-	s.OnMonitorEvent("fra", started)
-	s.OnMonitorEvent("fra", traceCycle(1, &pb.Hop{Ttl: 5, Sent: 3, Received: 3, SampleUs: u32(250000), LastUs: 250000, BestUs: 250000, AvgUs: 250000, WorstUs: 250000}))
-	expectRTTSamples(t, s, "1.5", 6)
-}
-
-// When the path shortens the target answers at a TTL a router held before;
-// the router's replies there are not the target's.
-func TestSinkTraceRTTPathChange(t *testing.T) {
-	s := newTestSink(t, []MonitorConfig{
-		{ID: "t1", Kind: "trace", Target: "1.2.3.4", IntervalS: 10},
-	}, nil)
-	s.OnMonitorEvent("fra", traceCycle(1,
-		&pb.Hop{Ttl: 1, Sent: 1, Received: 1, LastUs: 4000, BestUs: 4000, AvgUs: 4000, WorstUs: 4000},
-		&pb.Hop{Ttl: 2, Sent: 1, Received: 1, LastUs: 250000, BestUs: 250000, AvgUs: 250000, WorstUs: 250000}))
-	s.OnMonitorEvent("fra", traceCycle(2,
-		&pb.Hop{Ttl: 1, Sent: 2, Received: 2, LastUs: 500000, BestUs: 4000, AvgUs: 252000, WorstUs: 500000}))
-	expectRTTSamples(t, s, "0.75", 2)
+	// The route grew: a router answers where the target did.
+	cycle(3, &pb.Hop{Ttl: 5, Sent: 4, Received: 4, SampleUs: u32(3000), LastUs: 3000, AvgUs: 188250})
+	if n := testutil.CollectAndCount(s.rttSeconds); n != 0 {
+		t.Errorf("rtt_seconds series after a router's reply = %d, want 0", n)
+	}
+	expectRTTSamples(t, s, "0.75", 3)
 }
 
 // A sweep running as a stale site resumes must not delete the RTT that came

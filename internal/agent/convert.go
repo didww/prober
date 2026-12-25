@@ -101,6 +101,9 @@ func cycleToProto(c *trace.Cycle) *pb.Cycle {
 		}
 		out.Hops = append(out.Hops, ph)
 	}
+	for _, d := range c.TargetRTTs {
+		out.TargetRttsUs = append(out.TargetRttsUs, us(d))
+	}
 	return out
 }
 

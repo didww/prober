@@ -76,6 +76,8 @@ type session struct {
 
 	reachedAt    int
 	missedTarget int
+	// targetRTTs are the target's answers not yet reported.
+	targetRTTs []time.Duration
 }
 
 // missedTargetLimit is how many reported cycles without a target reply it
@@ -331,14 +333,21 @@ func (s *session) handleReply(r reply) {
 	s.settle(p)
 	s.hop(p.ttl).reply(r.from, rtt)
 
+	// Probes sent past the target before its first answer came back are
+	// answered by it too. They are the same measurement again: the target is
+	// at the lowest TTL it answers at, and only that answer counts. A route
+	// that grew is found by report giving up on the old TTL, not from here.
+	atTarget := r.kind == replyFromTarget && (s.reachedAt == 0 || p.ttl <= s.reachedAt)
+
 	if c := s.cycles[p.cycle]; c != nil {
 		c.samples[p.ttl] = &rtt
 		c.outstanding--
-		if r.kind == replyFromTarget {
+		if atTarget {
 			c.targetSeen = true
 		}
 	}
-	if r.kind == replyFromTarget {
+	if atTarget {
+		s.targetRTTs = append(s.targetRTTs, rtt)
 		s.reachedAt = p.ttl
 		s.missedTarget = 0
 	}
@@ -429,13 +438,16 @@ func (s *session) report(c *cycleState) {
 		}
 		hops = append(hops, s.hop(ttl).snapshot(ttl, sample, names))
 	}
+	rtts := s.targetRTTs
+	s.targetRTTs = nil
 	s.emit(Event{
 		Kind: CycleDone,
 		Time: time.Now(),
 		Cycle: &Cycle{
-			Number:    c.number,
-			ReachedAt: s.reachedAt,
-			Hops:      hops,
+			Number:     c.number,
+			ReachedAt:  s.reachedAt,
+			Hops:       hops,
+			TargetRTTs: rtts,
 		},
 	})
 }

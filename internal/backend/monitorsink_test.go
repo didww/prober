@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +35,19 @@ func newTestSink(t *testing.T, mons []MonitorConfig, vl *vlog.Client) *MonitorSi
 	return NewMonitorSink(reg, vl, prometheus.NewRegistry())
 }
 
+func u32(v uint32) *uint32 { return &v }
+
+// reachedCycle is a one-hop cycle whose target answered this cycle with
+// sampleUs; the run's mean is deliberately different, to tell them apart.
+func reachedCycle(n, sampleUs uint32) *pb.JobEvent {
+	return &pb.JobEvent{JobId: "mon:t1", Event: &pb.JobEvent_Cycle{
+		Cycle: &pb.Cycle{Number: n, ReachedAt: 1, Hops: []*pb.Hop{{
+			Ttl: 1, Addresses: []*pb.HopAddress{{Ip: "1.2.3.4"}},
+			Sent: n, Received: n, SampleUs: u32(sampleUs), LastUs: sampleUs, AvgUs: 99000,
+		}}, TargetRttsUs: []uint32{sampleUs}},
+	}}
+}
+
 func TestSinkTraceMetrics(t *testing.T) {
 	s := newTestSink(t, []MonitorConfig{
 		{ID: "t1", Kind: "trace", Target: "1.2.3.4", IntervalS: 10, Trace: &TraceParams{Protocol: "icmp"}},
@@ -44,8 +59,8 @@ func TestSinkTraceMetrics(t *testing.T) {
 	s.OnMonitorEvent("fra", &pb.JobEvent{JobId: "mon:t1", Event: &pb.JobEvent_Cycle{
 		Cycle: &pb.Cycle{Number: 1, ReachedAt: 1, Hops: []*pb.Hop{{
 			Ttl: 1, Addresses: []*pb.HopAddress{{Ip: "1.2.3.4"}},
-			Sent: 3, Received: 3, LossPct: 0, AvgUs: 12000,
-		}}},
+			Sent: 1, Received: 1, LossPct: 0, SampleUs: u32(12000), LastUs: 12000, AvgUs: 15000,
+		}}, TargetRttsUs: []uint32{12000}},
 	}})
 
 	lv := []string{"fra", "t1", "trace", "1.2.3.4", "icmp"}
@@ -60,6 +75,189 @@ func TestSinkTraceMetrics(t *testing.T) {
 	}
 	if v := testutil.ToFloat64(s.lossRatio.WithLabelValues(lv...)); v != 0 {
 		t.Errorf("loss_ratio = %v, want 0", v)
+	}
+	if v := testutil.ToFloat64(s.rttSeconds.WithLabelValues(lv...)); v != 0.012 {
+		t.Errorf("rtt_seconds = %v, want 0.012 (the latest answer, not the run's mean)", v)
+	}
+	if n := testutil.CollectAndCount(s.rttSamples); n != 1 {
+		t.Errorf("rtt_samples series = %d, want 1", n)
+	}
+}
+
+// The last RTT goes when a cycle's probe is lost, though the run has reached
+// the target before, while the sum and count keep every answered probe.
+func TestSinkTraceRTTLostCycle(t *testing.T) {
+	s := newTestSink(t, []MonitorConfig{
+		{ID: "t1", Kind: "trace", Target: "1.2.3.4", IntervalS: 10},
+	}, nil)
+	s.OnMonitorEvent("fra", reachedCycle(1, 10000))
+	s.OnMonitorEvent("fra", reachedCycle(2, 30000))
+	lv := []string{"fra", "t1", "trace", "1.2.3.4", "icmp"}
+	if v := testutil.ToFloat64(s.rttSeconds.WithLabelValues(lv...)); v != 0.03 {
+		t.Fatalf("rtt_seconds = %v, want 0.03", v)
+	}
+	lost := reachedCycle(3, 0)
+	hop := lost.GetCycle().Hops[0]
+	hop.SampleUs, hop.Received, hop.LastUs = nil, 2, 30000
+	lost.GetCycle().TargetRttsUs = nil
+	s.OnMonitorEvent("fra", lost)
+	if n := testutil.CollectAndCount(s.rttSeconds); n != 0 {
+		t.Errorf("rtt_seconds series after a lost cycle = %d, want 0", n)
+	}
+	want := `
+# HELP prober_monitor_rtt_samples_seconds Round-trip time of every probe that got an answer, as a sum and count (no quantiles).
+# TYPE prober_monitor_rtt_samples_seconds summary
+prober_monitor_rtt_samples_seconds_sum{kind="trace",monitor="t1",site="fra",target="1.2.3.4",transport="icmp"} 0.04
+prober_monitor_rtt_samples_seconds_count{kind="trace",monitor="t1",site="fra",target="1.2.3.4",transport="icmp"} 2
+`
+	if err := testutil.CollectAndCompare(s.rttSamples, readerFrom(want)); err != nil {
+		t.Errorf("rtt_samples: %v", err)
+	}
+}
+
+func expectRTTSamples(t *testing.T, s *MonitorSink, sum string, count int) {
+	t.Helper()
+	const labels = `{kind="trace",monitor="t1",site="fra",target="1.2.3.4",transport="icmp"}`
+	want := fmt.Sprintf(`
+# HELP prober_monitor_rtt_samples_seconds Round-trip time of every probe that got an answer, as a sum and count (no quantiles).
+# TYPE prober_monitor_rtt_samples_seconds summary
+prober_monitor_rtt_samples_seconds_sum%s %s
+prober_monitor_rtt_samples_seconds_count%s %d
+`, labels, sum, labels, count)
+	if err := testutil.CollectAndCompare(s.rttSamples, readerFrom(want)); err != nil {
+		t.Errorf("rtt_samples: %v", err)
+	}
+}
+
+// The RTT metrics take exactly the target's answers the agent reports, which
+// may be none or several in a cycle, whatever the hop at the target's TTL
+// says: its sample is unset for a late answer, and its totals can hold a
+// router's replies.
+func TestSinkTraceRTTFromTargetAnswers(t *testing.T) {
+	s := newTestSink(t, []MonitorConfig{
+		{ID: "t1", Kind: "trace", Target: "1.2.3.4", IntervalS: 10},
+	}, nil)
+	lv := []string{"fra", "t1", "trace", "1.2.3.4", "icmp"}
+	cycle := func(n uint32, hop *pb.Hop, rtts ...uint32) {
+		s.OnMonitorEvent("fra", &pb.JobEvent{JobId: "mon:t1", Event: &pb.JobEvent_Cycle{
+			Cycle: &pb.Cycle{Number: n, ReachedAt: 5, Hops: []*pb.Hop{hop}, TargetRttsUs: rtts},
+		}})
+	}
+
+	// A late answer: no sample, but counted.
+	cycle(1, &pb.Hop{Ttl: 5, Sent: 2, Received: 1, LastUs: 125000, AvgUs: 125000}, 125000)
+	if v := testutil.ToFloat64(s.rttSeconds.WithLabelValues(lv...)); v != 0.125 {
+		t.Errorf("rtt_seconds = %v, want 0.125", v)
+	}
+	expectRTTSamples(t, s, "0.125", 1)
+
+	// The last cycle of a run waits for its own answer, so it brings two.
+	cycle(2, &pb.Hop{Ttl: 5, Sent: 3, Received: 3, SampleUs: u32(500000), LastUs: 500000, AvgUs: 250000}, 125000, 500000)
+	if v := testutil.ToFloat64(s.rttSeconds.WithLabelValues(lv...)); v != 0.5 {
+		t.Errorf("rtt_seconds = %v, want 0.5", v)
+	}
+	expectRTTSamples(t, s, "0.75", 3)
+
+	// The route grew: a router answers where the target did.
+	cycle(3, &pb.Hop{Ttl: 5, Sent: 4, Received: 4, SampleUs: u32(3000), LastUs: 3000, AvgUs: 188250})
+	if n := testutil.CollectAndCount(s.rttSeconds); n != 0 {
+		t.Errorf("rtt_seconds series after a router's reply = %d, want 0", n)
+	}
+	expectRTTSamples(t, s, "0.75", 3)
+}
+
+// A sweep running as a stale site resumes must not delete the RTT that came
+// with the resumption.
+func TestSinkSweepKeepsResumedRTT(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  MonitorConfig
+		ev   func(n uint32) *pb.JobEvent
+	}{
+		{"trace", MonitorConfig{ID: "t1", Kind: "trace", Target: "1.2.3.4", IntervalS: 10},
+			func(n uint32) *pb.JobEvent { return reachedCycle(n, 10000) }},
+		{"sip", MonitorConfig{ID: "s1", Kind: "sip", Target: "5.5.5.5", IntervalS: 10},
+			func(n uint32) *pb.JobEvent {
+				return &pb.JobEvent{JobId: "mon:s1", Event: &pb.JobEvent_SipResult{
+					SipResult: &pb.SipResult{Cycle: n, StatusCode: 200, Responded: true, RttUs: u32(10000)},
+				}}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestSink(t, []MonitorConfig{tc.cfg}, nil)
+			s.OnMonitorEvent("fra", tc.ev(1))
+			for i := uint32(2); i < 5000; i++ {
+				s.mu.Lock()
+				s.state[monKey{"fra", tc.cfg.ID}].last.At = time.Now().Add(-2 * staleAfter(10))
+				s.mu.Unlock()
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); <-start; s.Sweep(time.Now()) }()
+				go func() { defer wg.Done(); <-start; s.OnMonitorEvent("fra", tc.ev(i)) }()
+				close(start)
+				wg.Wait()
+				if n := testutil.CollectAndCount(s.rttSeconds); n != 1 {
+					t.Fatalf("round %d: rtt_seconds series = %d, want 1", i, n)
+				}
+			}
+		})
+	}
+}
+
+// Only the stale site's RTT goes; a site still reporting keeps its own.
+func TestSinkStaleSweepIsPerSite(t *testing.T) {
+	s := newTestSink(t, []MonitorConfig{
+		{ID: "t1", Kind: "trace", Target: "1.2.3.4", IntervalS: 10},
+	}, nil)
+	s.OnMonitorEvent("fra", reachedCycle(1, 10000))
+	s.OnMonitorEvent("ams", reachedCycle(1, 20000))
+	s.mu.Lock()
+	s.state[monKey{"fra", "t1"}].last.At = time.Now().Add(-2 * staleAfter(10))
+	s.mu.Unlock()
+	s.Sweep(time.Now())
+	if n := testutil.CollectAndCount(s.rttSeconds); n != 1 {
+		t.Fatalf("rtt_seconds series = %d, want 1", n)
+	}
+	if v := testutil.ToFloat64(s.rttSeconds.WithLabelValues("ams", "t1", "trace", "1.2.3.4", "icmp")); v != 0.02 {
+		t.Errorf("rtt_seconds at ams = %v, want 0.02", v)
+	}
+}
+
+func TestSinkRTTDroppedOnError(t *testing.T) {
+	s := newTestSink(t, []MonitorConfig{
+		{ID: "t1", Kind: "trace", Target: "1.2.3.4", IntervalS: 10},
+	}, nil)
+	s.OnMonitorEvent("fra", reachedCycle(1, 10000))
+	if n := testutil.CollectAndCount(s.rttSeconds); n != 1 {
+		t.Fatalf("rtt_seconds series = %d, want 1", n)
+	}
+	s.OnMonitorEvent("fra", &pb.JobEvent{JobId: "mon:t1", Event: &pb.JobEvent_Error{
+		Error: &pb.JobError{Code: pb.JobError_CODE_RESOLVE, Message: "no such host"},
+	}})
+	if n := testutil.CollectAndCount(s.rttSeconds); n != 0 {
+		t.Errorf("rtt_seconds series after an error = %d, want 0", n)
+	}
+}
+
+// A site that stops reporting loses its last RTT once it is stale, long
+// before it is forgotten; its other series stay until then.
+func TestSinkRTTDroppedWhenStale(t *testing.T) {
+	s := newTestSink(t, []MonitorConfig{
+		{ID: "t1", Kind: "trace", Target: "1.2.3.4", IntervalS: 10},
+	}, nil)
+	s.OnMonitorEvent("fra", reachedCycle(1, 10000))
+	now := time.Now()
+	s.Sweep(now.Add(staleAfter(10) / 2))
+	if n := testutil.CollectAndCount(s.rttSeconds); n != 1 {
+		t.Fatalf("rtt_seconds series while fresh = %d, want 1", n)
+	}
+	s.Sweep(now.Add(staleAfter(10) + time.Second))
+	if n := testutil.CollectAndCount(s.rttSeconds); n != 0 {
+		t.Errorf("rtt_seconds series once stale = %d, want 0", n)
+	}
+	if n := testutil.CollectAndCount(s.up); n != 1 {
+		t.Errorf("up series once stale = %d, want 1 (kept until forgotten)", n)
 	}
 }
 
@@ -86,6 +284,12 @@ func TestSinkTraceUnreachable(t *testing.T) {
 	if v := testutil.ToFloat64(s.lossRatio.WithLabelValues(lv...)); v != 1 {
 		t.Errorf("loss_ratio = %v, want 1", v)
 	}
+	if n := testutil.CollectAndCount(s.rttSeconds); n != 0 {
+		t.Errorf("rtt_seconds series = %d, want 0 (unreachable)", n)
+	}
+	if n := testutil.CollectAndCount(s.rttSamples); n != 0 {
+		t.Errorf("rtt_samples series = %d, want 0 (unreachable)", n)
+	}
 }
 
 func TestSinkSipMetrics(t *testing.T) {
@@ -105,6 +309,9 @@ func TestSinkSipMetrics(t *testing.T) {
 	}
 	if v := testutil.ToFloat64(s.up.WithLabelValues(lv...)); v != 1 {
 		t.Errorf("up = %v, want 1", v)
+	}
+	if v := testutil.ToFloat64(s.rttSeconds.WithLabelValues(lv...)); v != 0.03 {
+		t.Errorf("rtt_seconds = %v, want 0.03", v)
 	}
 	code := append(append([]string{}, lv...), "200")
 	if v := testutil.ToFloat64(s.sipResponses.WithLabelValues(code...)); v != 1 {
@@ -139,6 +346,10 @@ func TestSinkSipMetrics(t *testing.T) {
 	}
 	if v := testutil.ToFloat64(s.successTotal.WithLabelValues(lv...)); v != 2 {
 		t.Errorf("success_total after timeout = %v, want 2", v)
+	}
+	// The last RTT must not outlive the response it came from.
+	if n := testutil.CollectAndCount(s.rttSeconds); n != 0 {
+		t.Errorf("rtt_seconds series after timeout = %d, want 0", n)
 	}
 	timeout := append(append([]string{}, lv...), "timeout")
 	if v := testutil.ToFloat64(s.sipResponses.WithLabelValues(timeout...)); v != 1 {

@@ -2356,8 +2356,13 @@ type Cycle struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Number uint32                 `protobuf:"varint,1,opt,name=number,proto3" json:"number,omitempty"`
 	// TTL at which the target answered, 0 while not yet reached.
-	ReachedAt     uint32 `protobuf:"varint,2,opt,name=reached_at,json=reachedAt,proto3" json:"reached_at,omitempty"`
-	Hops          []*Hop `protobuf:"bytes,3,rep,name=hops,proto3" json:"hops,omitempty"`
+	ReachedAt uint32 `protobuf:"varint,2,opt,name=reached_at,json=reachedAt,proto3" json:"reached_at,omitempty"`
+	Hops      []*Hop `protobuf:"bytes,3,rep,name=hops,proto3" json:"hops,omitempty"`
+	// RTTs of the target's own answers since the previous cycle was reported,
+	// in order of arrival. Unlike a hop's sample and totals, these include
+	// answers to earlier cycles that came after their cycle was reported, and
+	// never a router's.
+	TargetRttsUs  []uint32 `protobuf:"varint,4,rep,packed,name=target_rtts_us,json=targetRttsUs,proto3" json:"target_rtts_us,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2409,6 +2414,13 @@ func (x *Cycle) GetReachedAt() uint32 {
 func (x *Cycle) GetHops() []*Hop {
 	if x != nil {
 		return x.Hops
+	}
+	return nil
+}
+
+func (x *Cycle) GetTargetRttsUs() []uint32 {
+	if x != nil {
+		return x.TargetRttsUs
 	}
 	return nil
 }
@@ -2889,12 +2901,13 @@ const file_prober_v1_agent_proto_rawDesc = "" +
 	"\bprotocol\x18\x04 \x01(\x0e2\x13.prober.v1.ProtocolR\bprotocol\x120\n" +
 	"\x06family\x18\x05 \x01(\x0e2\x18.prober.v1.AddressFamilyR\x06family\x12\x1c\n" +
 	"\ttransport\x18\x06 \x01(\tR\ttransport\x12 \n" +
-	"\vnameservers\x18\a \x03(\tR\vnameservers\"b\n" +
+	"\vnameservers\x18\a \x03(\tR\vnameservers\"\x88\x01\n" +
 	"\x05Cycle\x12\x16\n" +
 	"\x06number\x18\x01 \x01(\rR\x06number\x12\x1d\n" +
 	"\n" +
 	"reached_at\x18\x02 \x01(\rR\treachedAt\x12\"\n" +
-	"\x04hops\x18\x03 \x03(\v2\x0e.prober.v1.HopR\x04hops\"\xe3\x02\n" +
+	"\x04hops\x18\x03 \x03(\v2\x0e.prober.v1.HopR\x04hops\x12$\n" +
+	"\x0etarget_rtts_us\x18\x04 \x03(\rR\ftargetRttsUs\"\xe3\x02\n" +
 	"\x03Hop\x12\x10\n" +
 	"\x03ttl\x18\x01 \x01(\rR\x03ttl\x123\n" +
 	"\taddresses\x18\x02 \x03(\v2\x15.prober.v1.HopAddressR\taddresses\x12 \n" +

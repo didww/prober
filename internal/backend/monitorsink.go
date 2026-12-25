@@ -74,8 +74,19 @@ type monState struct {
 	startedAt time.Time
 	lastCycle *pb.Cycle
 
+	// What the run in progress has already been seen to report at each TTL,
+	// so a cycle's running totals yield the replies new since the last one.
+	seen map[uint32]hopSeen
+
 	// The newest outcome, for the monitors page. Zero until the first result.
 	last Outcome
+}
+
+// hopSeen is how many replies a TTL had reported by the latest cycle, and
+// the sum of their RTTs in microseconds.
+type hopSeen struct {
+	received uint32
+	sumUs    uint64
 }
 
 // Outcome is one probe's result as the monitors page shows it: when it came,
@@ -295,7 +306,7 @@ func (s *MonitorSink) Sweep(now time.Time) {
 			// A silent site's last RTT is not a measurement of now: drop it
 			// as soon as the monitors page calls the site stale, rather than
 			// leave it looking live until the site is forgotten.
-			s.rttSeconds.DeletePartialMatch(prometheus.Labels{"site": k.site, "monitor": k.monitor})
+			s.rttSeconds.DeleteLabelValues(k.site, k.monitor, st.kind, st.target, st.transport)
 		}
 	}
 	changed := map[string]Aggregate{}
@@ -458,7 +469,7 @@ func NewMonitorSink(reg *MonitorRegistry, vl *vlog.Client, promReg prometheus.Re
 		// any window (rate of _sum over rate of _count) is exact.
 		rttSeconds: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "prober_monitor_rtt_seconds",
-			Help: "Round-trip time to the target on the last probe; absent when that probe got no answer or the site has gone stale.",
+			Help: "Round-trip time of the target's latest answer; absent when the last cycle or probe brought no answer or the site has gone stale.",
 		}, baseLabels),
 		rttSamples: prometheus.NewSummaryVec(prometheus.SummaryOpts{
 			Name: "prober_monitor_rtt_samples_seconds",
@@ -586,9 +597,9 @@ func (s *MonitorSink) OnMonitorEvent(site string, ev *pb.JobEvent) {
 		// A failed probe (resolve/policy/engine): count it and mark down.
 		s.probesTotal.WithLabelValues(lv...).Inc()
 		s.up.WithLabelValues(lv...).Set(0)
-		s.recordRTT(lv, nil)
 		s.mu.Lock()
 		s.keepLocked(site, id, st)
+		s.recordRTTLocked(lv, nil)
 		st.last = Outcome{At: time.Now(), Resolved: st.resolved, Source: st.source, Error: e.Error.Message}
 		if st.kind != "sip" {
 			st.last.LossPct = 100
@@ -632,6 +643,7 @@ func (s *MonitorSink) onStarted(st *monState, ev *pb.JobEvent, started *pb.JobSt
 		st.startedAt = ev.Time.AsTime()
 	}
 	st.lastCycle = nil
+	st.seen = nil
 }
 
 // onCycle updates RTT, loss, and up from a trace/ping cycle, and keeps the
@@ -642,14 +654,6 @@ func (s *MonitorSink) onCycle(site, id string, st *monState, lv []string, c *pb.
 	if reached {
 		s.successTotal.WithLabelValues(lv...).Inc()
 	}
-	// This cycle's own sample, not the run's mean (AvgUs), which lags a
-	// change by up to the whole run; unset when this cycle's probe was lost,
-	// even though reached counts any answer so far in the run.
-	var sample *uint32
-	if reached {
-		sample = hop.SampleUs
-	}
-	s.recordRTT(lv, sample)
 	s.up.WithLabelValues(lv...).Set(boolGauge(reached))
 	loss := 1.0
 	if reached {
@@ -659,6 +663,7 @@ func (s *MonitorSink) onCycle(site, id string, st *monState, lv []string, c *pb.
 
 	s.mu.Lock()
 	s.keepLocked(site, id, st)
+	s.recordRTTLocked(lv, st.newRTTs(c, hop, reached))
 	st.last = Outcome{
 		At: time.Now(), Resolved: st.resolved, Source: st.source,
 		Up: reached, LossPct: loss * 100, Reached: reached, Cycles: c.Number, Hops: len(c.Hops),
@@ -690,14 +695,14 @@ func (s *MonitorSink) onSipResult(site, id string, st *monState, lv []string, r 
 		s.successTotal.WithLabelValues(lv...).Inc()
 	}
 	s.up.WithLabelValues(lv...).Set(boolGauge(success))
-	var sample *uint32
-	if r.Responded {
-		sample = r.RttUs
+	var rtts []uint32
+	if r.Responded && r.RttUs != nil {
+		rtts = []uint32{*r.RttUs}
 	}
-	s.recordRTT(lv, sample)
 
 	s.mu.Lock()
 	s.keepLocked(site, id, st)
+	s.recordRTTLocked(lv, rtts)
 	st.last = Outcome{
 		At: time.Now(), Resolved: st.resolved, Source: st.source,
 		Up: success, Code: int(r.StatusCode), Reason: r.Reason, Responded: r.Responded,
@@ -708,17 +713,70 @@ func (s *MonitorSink) onSipResult(site, id string, st *monState, lv []string, r 
 	s.mu.Unlock()
 }
 
-// recordRTT exports one probe's RTT: it becomes the last value and is added
-// to the sum and count. A probe with no answer (nil) removes the last value,
-// so a stale RTT never stands in for a target that has stopped answering.
-func (s *MonitorSink) recordRTT(lv []string, us *uint32) {
-	if us == nil {
+// newRTTs returns the RTTs, in microseconds and newest last, of the replies
+// the target gave since the previous cycle of this run. It works from the
+// hop's running totals rather than SampleUs, which is unset when a cycle is
+// reported before its reply arrives: a trace probes the target last, so any
+// RTT beyond the short remainder of the interval would never be seen.
+//
+// The newest RTT is exact. When several replies arrived in one cycle the
+// others are known only by their sum, and are returned as their mean.
+func (st *monState) newRTTs(c *pb.Cycle, dest *pb.Hop, reached bool) []uint32 {
+	var out []uint32
+	// Every hop is tracked, not just the target's: when a path shortens, the
+	// target moves to a TTL a router used to answer at, and that router's
+	// replies are not the target's.
+	for _, h := range c.Hops {
+		prev := st.seen[h.Ttl]
+		if h.Received < prev.received {
+			prev = hopSeen{} // a new run whose Started event was missed
+		}
+		n := h.Received - prev.received
+		if n == 0 {
+			continue
+		}
+		sum := prev.sumUs + uint64(h.LastUs)
+		var rest uint32
+		if n > 1 {
+			// AvgUs is truncated to a microsecond, so the difference can be
+			// slightly off; the hop's extremes bound it.
+			if total := uint64(h.AvgUs) * uint64(h.Received); total > sum {
+				rest = uint32((total - sum) / uint64(n-1))
+			}
+			rest = max(h.BestUs, min(rest, h.WorstUs))
+			sum += uint64(rest) * uint64(n-1)
+		}
+		if st.seen == nil {
+			st.seen = map[uint32]hopSeen{}
+		}
+		st.seen[h.Ttl] = hopSeen{received: h.Received, sumUs: sum}
+		if reached && h == dest {
+			for range n - 1 {
+				out = append(out, rest)
+			}
+			out = append(out, h.LastUs)
+		}
+	}
+	return out
+}
+
+// recordRTTLocked exports the RTTs of newly received answers: each is added
+// to the sum and count, and the last becomes the current value. With no
+// answer the current value is removed, so a stale RTT never stands in for a
+// target that has stopped answering.
+//
+// The caller holds s.mu and updates st.last before releasing it, so a sweep
+// cannot judge the site stale by its old outcome and delete a fresh RTT.
+func (s *MonitorSink) recordRTTLocked(lv []string, rtts []uint32) {
+	if len(rtts) == 0 {
 		s.rttSeconds.DeleteLabelValues(lv...)
 		return
 	}
-	v := float64(*us) / 1e6
-	s.rttSeconds.WithLabelValues(lv...).Set(v)
-	s.rttSamples.WithLabelValues(lv...).Observe(v)
+	samples := s.rttSamples.WithLabelValues(lv...)
+	for _, us := range rtts {
+		samples.Observe(float64(us) / 1e6)
+	}
+	s.rttSeconds.WithLabelValues(lv...).Set(float64(rtts[len(rtts)-1]) / 1e6)
 }
 
 // boolGauge maps a health boolean to a gauge value.
